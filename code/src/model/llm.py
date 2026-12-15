@@ -1,150 +1,55 @@
-import torch 
+import torch
 from torch import nn
-from modelscope.models import Model
-from swift import LoRAConfig, Swift
-from modelscope import AutoTokenizer 
+from transformers import GPT2Model
 
-class BaseModel(nn.Module):
-    def __init__(self):
-        super(BaseModel, self).__init__()
 
-    def forward(self, input_ids, attention_mask=None, labels=None):
-        raise NotImplementedError("Subclasses should implement this method.")
+class GPT2(nn.Module):
+    """Frozen GPT-2 backbone, truncated to the first `layers` blocks.
 
-    def gettokenizer(self):
-        return NotImplementedError("Subclasses should implement this method.")
+    The whole model is frozen (attention, MLP, every LayerNorm and the positional
+    embeddings); no LoRA is applied. The model is fed `inputs_embeds` only, so the
+    token-embedding table is replaced by Identity when `drop_wte` is set.
 
-    def getembedding(self, input_ids):
-        raise NotImplementedError("Subclasses should implement this method.")
+    `llm_path` is a local directory or a Hugging Face model id (default: 'gpt2').
+    """
 
-    def get_month_embedding(self):
-        raise NotImplementedError("Subclasses should implement this method.")
+    def __init__(self, llm_path='gpt2', layers=None, drop_wte=True):
+        super().__init__()
 
-    def get_week_embedding(self):
-        raise NotImplementedError("Subclasses should implement this method.")
-    
-class GPT2(BaseModel):
-    def __init__(self, lora, ln_grad, layers=None): 
-        super(GPT2, self).__init__()
+        print(f"Loading GPT-2 from: {llm_path}")
+        self.llm = GPT2Model.from_pretrained(llm_path)
+        self.dim = self.llm.config.n_embd   # 768
 
-        try:
-            print("Loading local model")
-            local_model_path = '/home/user03/VARDiff-test/newtest1/AIC-LLM/gpt2_modelscope/AI-ModelScope/gpt2'
-            self.llm = Model.from_pretrained(local_model_path, trust_remote_code=True, local_files_only=True)
-            self.tokenizer = AutoTokenizer.from_pretrained(local_model_path, trust_remote_code=True, local_files_only=True)
-        except:
-            print("Loading remote model")
-            self.llm = Model.from_pretrained('AI-ModelScope/gpt2', trust_remote_code=True)
-            self.tokenizer = AutoTokenizer.from_pretrained('AI-ModelScope/gpt2', trust_remote_code=True)
-        
-        self.dim = 768
+        if layers is not None:
+            self.llm.h = self.llm.h[:layers]
 
-        if not layers is None:
-            self.llm.transformer.h = self.llm.transformer.h[:layers]
-        
-        for name, param in self.llm.named_parameters():
+        if drop_wte:
+            self.llm.wte = nn.Identity()
+
+        for param in self.llm.parameters():
             param.requires_grad_(False)
-        
-        if lora:
-            lora_config = LoRAConfig(
-                r=16,
-                lora_alpha=32,
-                target_modules=['q_attn','c_attn'],
-                lora_dropout=0.,
-            )
-            self.llm = Swift.prepare_model(self.llm, lora_config,trust_remote_code=True).model
 
-        if ln_grad:
-            for name, param in self.llm.named_parameters():
-                if 'ln_' in name or 'wpe' in name:
-                    param.requires_grad_(True)
-    
-    def forward(self, input: torch.FloatTensor, attention_mask=None):
-        output = self.llm(inputs_embeds=input, attention_mask=attention_mask, output_hidden_states=True).hidden_states[-1]
+    def forward(self, x: torch.FloatTensor, attention_mask=None):
+        return self.llm(inputs_embeds=x, attention_mask=attention_mask,
+                        output_hidden_states=True).hidden_states[-1]
 
-        return output
-    
-    def gettokenizer(self):
-        return self.tokenizer
 
-    def getembedding(self, input_ids):
-        return self.llm.transformer.wte(input_ids)
+class Transformer(nn.Module):
+    """Ablation backbone ("trainable Transformer"): a randomly initialised, fully trainable
+    Transformer encoder with the same width as GPT-2."""
 
-class Transformer(BaseModel):
-    def __init__(self,causal,lora,ln_grad,layers=None):
+    def __init__(self, causal=False, layers=None):
         super().__init__()
 
         self.dim = 768
-        self.emb_dim = 768
+        num_layers = 3 if layers is None else layers
 
-        encoder_layer = nn.TransformerEncoderLayer(d_model=self.emb_dim, nhead=12)
-        self.llm = nn.TransformerEncoder(encoder_layer=encoder_layer,num_layers=3)
+        encoder_layer = nn.TransformerEncoderLayer(d_model=self.dim, nhead=12, batch_first=True)
+        self.llm = nn.TransformerEncoder(encoder_layer=encoder_layer, num_layers=num_layers)
+        self.causal = bool(causal)
 
-
-    def forward(self,x:torch.FloatTensor,attention_mask=None):
-
-        out = self.llm(x)
-
-        return out
-
-class LLaMA7B(BaseModel):
-    def __init__(self, lora, ln_grad, layers=None): 
-        super(LLaMA7B, self).__init__()
-        from transformers import AutoConfig, AutoModel, AutoTokenizer
-
-        print("Loading LLaMA-7B model")
-        model_name = 'huggyllama/llama-7b'
-        
-        self.llama_config = AutoConfig.from_pretrained(model_name)
-        if layers is not None:
-             self.llama_config.num_hidden_layers = layers
-        self.llama_config.output_attentions = True
-        self.llama_config.output_hidden_states = True
-        
-        try:
-            self.llm = AutoModel.from_pretrained(
-                model_name,
-                trust_remote_code=True,
-                local_files_only=True,
-                config=self.llama_config,
-            )
-        except EnvironmentError:  # downloads model from HF is not already done
-            print("Local model files not found. Attempting to download...")
-            self.llm = AutoModel.from_pretrained(
-                model_name,
-                trust_remote_code=True,
-                local_files_only=False,
-                config=self.llama_config,
-            )
-            
-        try:
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_name,
-                trust_remote_code=True,
-                local_files_only=True
-            )
-        except EnvironmentError:  # downloads the tokenizer from HF if not already done
-            print("Local tokenizer files not found. Attempting to download them..")
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                model_name,
-                trust_remote_code=True,
-                local_files_only=False
-            )
-        
-        self.dim = 4096
-
-        # Freeze
-        for name, param in self.llm.named_parameters():
-            param.requires_grad_(False)
-            
-    def forward(self, input: torch.FloatTensor, attention_mask=None):
-        output = self.llm(inputs_embeds=input, attention_mask=attention_mask).hidden_states[-1]
-        return output
-    
-    def gettokenizer(self):
-        return self.tokenizer
-
-    def getembedding(self, input_ids):
-        return self.llm.get_input_embeddings()(input_ids)
-
-
+    def forward(self, x: torch.FloatTensor, attention_mask=None):
+        mask = None
+        if self.causal:
+            mask = nn.Transformer.generate_square_subsequent_mask(x.size(1), device=x.device, dtype=x.dtype)
+        return self.llm(x, mask=mask)

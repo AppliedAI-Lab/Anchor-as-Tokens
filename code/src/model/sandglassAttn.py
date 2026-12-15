@@ -5,8 +5,13 @@ import numpy as np
 from model.position import PositionalEncoding
 
 class SAG(nn.Module):
-    def __init__(self, sag_dim, sag_tokens, emb_dim, sample_len, features, dropout):
+    def __init__(self, sag_dim, sag_tokens, emb_dim, sample_len, features, dropout, token_dim=None):
         super().__init__()
+
+        # token_dim: width of the spatial tokens coming from the tokenizers (decoupled
+        # from the LLM width emb_dim). Defaults to emb_dim for backward compatibility.
+        if token_dim is None:
+            token_dim = emb_dim
 
         self.sag_tokens = sag_tokens
         self.num_heads = 4
@@ -17,28 +22,26 @@ class SAG(nn.Module):
         self.pe = PositionalEncoding(num_hiddens=sag_dim,dropout=dropout,max_len=1024)
 
         self.emc_mha = nn.MultiheadAttention(embed_dim=sag_dim,num_heads=self.num_heads,batch_first=True, dropout=dropout)
+        # value comes from the LLM hidden state -> vdim=emb_dim
         self.dec_mha = nn.MultiheadAttention(embed_dim=sag_dim,num_heads=self.num_heads,batch_first=True, dropout=dropout,vdim=emb_dim)
 
-        self.enc_fc = nn.Linear(in_features=sag_dim,out_features=emb_dim)
-        self.dec_fc = nn.Linear(in_features=sag_dim,out_features=emb_dim)
+        # decode output is added back to the token_dim spatial tokens
+        self.dec_fc = nn.Linear(in_features=sag_dim,out_features=token_dim)
 
-        self.x_fc = nn.Linear(in_features=emb_dim,out_features=sag_dim)
+        # tokens enter SAG at token_dim
+        self.x_fc = nn.Linear(in_features=token_dim,out_features=sag_dim)
 
+        self.en_ln = nn.LayerNorm(sag_dim)
+        self.de_ln = nn.LayerNorm(token_dim)
 
-        self.en_ln = nn.LayerNorm(emb_dim)
-        self.de_ln = nn.LayerNorm(emb_dim)
     def encode(self,x):
-        #x(B,N,D)
         B,N,H = x.shape
-        # print(x.shape)
 
         kv = self.x_fc(x)
 
         q = self.pe(self.hyper_nodes)
 
         out,attn_weights = self.emc_mha(query=q.repeat(B,1,1),key=self.pe(kv),value=kv) #B,N',D
-
-        out = self.enc_fc(out)
 
         out = self.en_ln(out)
 

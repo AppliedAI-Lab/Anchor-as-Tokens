@@ -10,3 +10,8 @@ code/wandb
 .tmp.*
 
 code/logs/*
+
+# datasets and cached windows / anchor databases
+data/traffic/
+logs/
+wandb/

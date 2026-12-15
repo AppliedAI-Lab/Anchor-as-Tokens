@@ -1,372 +1,176 @@
-import torch
 import numpy as np
-import torch.utils.data
-from utils.utils import get_adjacency_matrix_2direction, get_adjacency_matrix
-from typing import Any, Dict, Optional, Tuple, Union
 import pandas as pd
-from data.scaler import StandardScaler, MinMaxScaler
-import os
+import torch
+import torch.utils.data
+
+from data.scaler import StandardScaler
+from data.spatial_anchor import build_spatial_db, assign_clusters, load_encoder
+from utils.utils import get_adjacency_matrix
+
+# The test set is always the last TEST_FRAC of the series and the validation set is the
+# `val_ratio` block right before it; the training set starts at the beginning.
+TEST_FRAC = 0.2
+
 
 def generate_sample_by_sliding_window(data, sample_len, step=1):
     sample = []
     for i in range(0, data.shape[0] - sample_len, step):
-        sample.append(torch.unsqueeze(data[i:i+sample_len], 0))
-    
+        sample.append(torch.unsqueeze(data[i:i + sample_len], 0))
+
     if (data.shape[0] - sample_len) % step != 0:
         sample.append(torch.unsqueeze(data[-sample_len:], 0))
-    
-    sample = torch.concat(sample, dim=0)
-    return sample
+
+    return torch.concat(sample, dim=0)
+
+
+def ffill_zeros(data):
+    """Forward-fills zeros along time (dim 0), per node/channel. Leading zeros are kept."""
+    T = data.shape[0]
+    t = torch.arange(T, device=data.device).view(-1, *([1] * (data.dim() - 1))).expand_as(data)
+    idx = torch.where(data != 0, t, torch.zeros_like(t))
+    idx = torch.cummax(idx, dim=0).values
+    return torch.gather(data, 0, idx)
 
 
 class BasicDataset(torch.utils.data.Dataset):
+    """One sample:
 
-    history: torch.Tensor              # (B, sample_len, node_num, features)
-    history_week_avg: torch.Tensor     # (B, sample_len, node_num, features) - weekly average
-    history_day_avg: torch.Tensor      # (B, sample_len, node_num, features) - daily average
-    history_month_avg: torch.Tensor    # (B, sample_len, node_num, features) - monthly average
-    target: torch.Tensor               # (B, output_len, node_num, output_dim)
-    target_week_avg: torch.Tensor      # (B, output_len, node_num, output_dim) - weekly average target
-    target_day_avg: torch.Tensor       # (B, output_len, node_num, output_dim) - daily average target
-    target_month_avg: torch.Tensor     # (B, output_len, node_num, output_dim) - monthly average target
-    timestamp: torch.Tensor            # (B, window_size, 5)
+    - history   (Th, N, input_dim)   X^c, scaled
+    - target    (Tf, N, output_dim)  Y, kept RAW (the prediction is inverse-transformed before L1)
+    - spa_hist  (Th, N, input_dim)   A^h_spa, scaled
+    - spa_tgt   (Tf, N, input_dim)   A^f_spa, scaled (used only by the anchor loss)
+    - timestamp (Th + Tf, 5)         [month, day, weekday, hour, minute]
 
-    def __init__(self, history, history_week_avg, history_day_avg, history_month_avg,
-                 target, target_week_avg, target_day_avg, target_month_avg, 
-                 timestamp, training=False) -> None:
+    The anchors are materialised lazily from the per-(window, node) cluster index `spa_idx`
+    and the shared prototype table `spa_values` (K, Th + Tf, F).
+    """
+
+    def __init__(self, history, target, spa_idx, spa_values, spa_hist_slice, spa_tgt_slice,
+                 timestamp) -> None:
         self.history = history
-        self.history_week_avg = history_week_avg
-        self.history_day_avg = history_day_avg
-        self.history_month_avg = history_month_avg
         self.target = target
-        self.target_week_avg = target_week_avg
-        self.target_day_avg = target_day_avg
-        self.target_month_avg = target_month_avg
+        self.spa_idx = spa_idx                  # (W, N) int16
+        self.spa_values = spa_values            # (K, L, F), one shared copy on the GPU
+        self.spa_hist_slice = spa_hist_slice
+        self.spa_tgt_slice = spa_tgt_slice
         self.timestamp = timestamp
-        self.training = training
 
     def __len__(self):
         return self.history.shape[0]
-    
+
     def __getitem__(self, index):
-        return (self.history[index], 
-                self.history_week_avg[index], self.history_day_avg[index], self.history_month_avg[index],
-                self.target[index], 
-                self.target_week_avg[index], self.target_day_avg[index], self.target_month_avg[index],
-                self.timestamp[index])
+        v = self.spa_values[self.spa_idx[index].long()]           # (N, L, F)
+        spa_hist = v[:, self.spa_hist_slice].permute(1, 0, 2)     # (Th, N, F)
+        spa_tgt = v[:, self.spa_tgt_slice].permute(1, 0, 2)       # (Tf, N, F)
+        return self.history[index], self.target[index], spa_hist, spa_tgt, self.timestamp[index]
 
 
 class DataProvider():
     node_num: int
     features: int
-    data: torch.Tensor       # (T, node_num, features) - dữ liệu gốc
-    timestamp: torch.Tensor  # (T, 5) - [month, day, weekday, hour, minute]
+    data: torch.Tensor       # (T, node_num, features)
+    timestamp: torch.Tensor  # (T, 5)
 
-    def __init__(self, data_path, adj_path, dataset, node_shuffle_seed=None) -> None:
+    def __init__(self, data_path, adj_path, dataset) -> None:
         self.dataset = dataset
-
         self.data, self.node_num, self.features, \
-        self.adj_mx, self.distance_mx, \
-        self.timestamp = self.read_data(data_path, adj_path)
+            self.adj_mx, self.distance_mx, \
+            self.timestamp = self.read_data(data_path, adj_path)
 
-        if node_shuffle_seed is not None:
-            rdm = np.random.RandomState(node_shuffle_seed)
-            idx = np.arange(self.node_num)
-            rdm.shuffle(idx)
-            idx = torch.from_numpy(idx)
-            self.data = self.data[:, idx, :]
-            self.adj_mx = self.adj_mx[idx, :][:, idx]
+    def getdataset(self, sample_len, output_len, window_size, input_dim, output_dim,
+                   train_ratio, val_ratio, spa_cfg, log=print):
 
-    def compute_weekly_average(self, train_data, train_timestamp):
-        T_full = self.data.shape[0]
-        
-        # Tính weekdaytime cho tập train
-        weekday = train_timestamp[:, 2]      # 0-6
-        hour = train_timestamp[:, 3]         # 0-23
-        minute = train_timestamp[:, 4]       # 0-59
-        train_weekdaytime = weekday * 288 + (hour * 60 + minute) // 5
-
-        weekly_avg_dict = {}
-        
-        # Tính trung bình cho từng node, từng feature
-        for node_idx in range(self.node_num):
-            for feature_idx in range(self.features):
-
-                flow_values = train_data[:, node_idx, feature_idx].cpu().numpy()
-                wdt_values = train_weekdaytime.cpu().numpy()
-
-                df = pd.DataFrame({
-                    'weekdaytime': wdt_values,
-                    'flow': flow_values
-                })
-                
-                def get_mean_without_null(data):
-                    return data[data != 0].mean() if (data != 0).any() else 0
-                
-                avg_by_wdt = df.groupby('weekdaytime')['flow'].apply(get_mean_without_null)
-                
-                for wdt, avg_val in avg_by_wdt.items():
-                    weekly_avg_dict[(node_idx, feature_idx, wdt)] = avg_val
-        
-        weekly_avg_full = torch.zeros_like(self.data)
-        
-        full_weekday = self.timestamp[:, 2]
-        full_hour = self.timestamp[:, 3]
-        full_minute = self.timestamp[:, 4]
-        full_wdt = (full_weekday * 288 + (full_hour * 60 + full_minute) // 5).cpu().numpy()
-        
-        for t in range(T_full):
-            wdt = full_wdt[t]
-            for node_idx in range(self.node_num):
-                for feature_idx in range(self.features):
-                    key = (node_idx, feature_idx, wdt)
-                    weekly_avg_full[t, node_idx, feature_idx] = weekly_avg_dict.get(key, 0)
-        
-        return weekly_avg_full
-
-    def compute_daily_average(self, train_data, train_timestamp):
-        T_full = self.data.shape[0]
-        hour = train_timestamp[:, 3]         # 0-23
-        minute = train_timestamp[:, 4]       # 0-59
-        train_daytime = (hour * 60 + minute) // 5  # 288 slots
-
-        daily_avg_dict = {}
-        
-        for node_idx in range(self.node_num):
-            for feature_idx in range(self.features):
-                flow_values = train_data[:, node_idx, feature_idx].cpu().numpy()
-                dt_values = train_daytime.cpu().numpy()
-
-                df = pd.DataFrame({
-                    'daytime': dt_values,
-                    'flow': flow_values
-                })
-                
-                def get_mean_without_null(data):
-                    return data[data != 0].mean() if (data != 0).any() else 0
-                
-                avg_by_dt = df.groupby('daytime')['flow'].apply(get_mean_without_null)
-                
-                for dt, avg_val in avg_by_dt.items():
-                    daily_avg_dict[(node_idx, feature_idx, dt)] = avg_val
-        
-        daily_avg_full = torch.zeros_like(self.data)
-        
-        full_hour = self.timestamp[:, 3]
-        full_minute = self.timestamp[:, 4]
-        full_dt = ((full_hour * 60 + full_minute) // 5).cpu().numpy()
-        
-        for t in range(T_full):
-            dt = full_dt[t]
-            for node_idx in range(self.node_num):
-                for feature_idx in range(self.features):
-                    key = (node_idx, feature_idx, dt)
-                    daily_avg_full[t, node_idx, feature_idx] = daily_avg_dict.get(key, 0)
-        
-        return daily_avg_full
-
-    def compute_monthly_average(self, train_data, train_timestamp):
-        T_full = self.data.shape[0]
-        
-        day = train_timestamp[:, 1]          # 1-31
-        hour = train_timestamp[:, 3]         # 0-23
-        minute = train_timestamp[:, 4]       # 0-59
-        train_monthdaytime = day * 288 + (hour * 60 + minute) // 5
-
-        monthly_avg_dict = {}
-        
-        for node_idx in range(self.node_num):
-            for feature_idx in range(self.features):
-                flow_values = train_data[:, node_idx, feature_idx].cpu().numpy()
-                mdt_values = train_monthdaytime.cpu().numpy()
-
-                df = pd.DataFrame({
-                    'monthdaytime': mdt_values,
-                    'flow': flow_values
-                })
-                
-                def get_mean_without_null(data):
-                    return data[data != 0].mean() if (data != 0).any() else 0
-                
-                avg_by_mdt = df.groupby('monthdaytime')['flow'].apply(get_mean_without_null)
-                
-                for mdt, avg_val in avg_by_mdt.items():
-                    monthly_avg_dict[(node_idx, feature_idx, mdt)] = avg_val
-        
-        monthly_avg_full = torch.zeros_like(self.data)
-        
-        full_day = self.timestamp[:, 1]
-        full_hour = self.timestamp[:, 3]
-        full_minute = self.timestamp[:, 4]
-        full_mdt = (full_day * 288 + (full_hour * 60 + full_minute) // 5).cpu().numpy()
-        
-        for t in range(T_full):
-            mdt = full_mdt[t]
-            for node_idx in range(self.node_num):
-                for feature_idx in range(self.features):
-                    key = (node_idx, feature_idx, mdt)
-                    monthly_avg_full[t, node_idx, feature_idx] = monthly_avg_dict.get(key, 0)
-        
-        return monthly_avg_full
-
-    def getdataset(self, sample_len, output_len, window_size,
-                   input_dim, output_dim,
-                   train_ratio, val_ratio, few_shot=1):
-        
         self.data = self.data.float().cuda()
         self.timestamp = self.timestamp.cuda()
 
         all_len = self.data.shape[0]
-        if few_shot != 1:
-            train_len = int(all_len * few_shot)
-        else:
-            train_len = int(all_len * train_ratio)
+        train_len = int(all_len * train_ratio)
+        test_len = int(all_len * TEST_FRAC)
         val_len = int(all_len * val_ratio)
 
+        test_range = [all_len - test_len, all_len]
+        val_range = [test_range[0] - val_len, test_range[0]]
         train_range = [0, train_len]
-        val_range = [train_len, train_len + val_len]
-        test_range = [train_len + val_len, all_len]
 
-        train_data = self.data[train_range[0]:train_range[1]]
-        train_te = self.timestamp[train_range[0]:train_range[1]]
-        
-        # Compute all 3 types of averages
-        weekly_avg = self.compute_weekly_average(train_data, train_te).cuda()
-        daily_avg = self.compute_daily_average(train_data, train_te).cuda()
-        monthly_avg = self.compute_monthly_average(train_data, train_te).cuda()
+        if train_range[1] > val_range[0]:
+            raise ValueError(
+                f"train overlaps val: train_len={train_len} > val_start={val_range[0]} "
+                f"(train_ratio + val_ratio must be <= {1 - TEST_FRAC}).")
 
-        scaler_data = self.data[train_range[0]:train_range[1]]
-        dim = scaler_data.shape[-1]
-        mean = [scaler_data[..., i:i+1].mean() for i in range(dim)]
-        std = [scaler_data[..., i:i+1].std() for i in range(dim)]
-        self.scaler = self.getscalerclass()(mean, std)
+        # --fill_missing: inputs (history, scaler, anchor DB) are forward-filled, targets stay raw
+        in_data = ffill_zeros(self.data) if spa_cfg.get('fill_missing', False) else self.data
+        if in_data is not self.data:
+            log(f"[fill_missing] forward-filled {(self.data == 0).float().mean().item():.2%} zero entries on the input side")
+        train_data = in_data[train_range[0]:train_range[1]]
 
-        # Training set
-        train_data_normal = self.data[train_range[0]:train_range[1]]
-        train_week_avg = weekly_avg[train_range[0]:train_range[1]]
-        train_day_avg = daily_avg[train_range[0]:train_range[1]]
-        train_month_avg = monthly_avg[train_range[0]:train_range[1]]
-        
-        train_sample = generate_sample_by_sliding_window(train_data_normal, sample_len=window_size)
-        train_sample_week = generate_sample_by_sliding_window(train_week_avg, sample_len=window_size)
-        train_sample_day = generate_sample_by_sliding_window(train_day_avg, sample_len=window_size)
-        train_sample_month = generate_sample_by_sliding_window(train_month_avg, sample_len=window_size)
-        
-        train_x = train_sample[:, :sample_len, ..., :input_dim]
-        train_x_week = train_sample_week[:, :sample_len, ..., :input_dim]
-        train_x_day = train_sample_day[:, :sample_len, ..., :input_dim]
-        train_x_month = train_sample_month[:, :sample_len, ..., :input_dim]
-        train_y = train_sample[:, -output_len:, ..., :output_dim]
-        train_y_week = train_sample_week[:, -output_len:, ..., :output_dim]
-        train_y_day = train_sample_day[:, -output_len:, ..., :output_dim]
-        train_y_month = train_sample_month[:, -output_len:, ..., :output_dim]
-        
-        train_x = self.scaler.transform(train_x)
-        train_x_week = self.scaler.transform(train_x_week)
-        train_x_day = self.scaler.transform(train_x_day)
-        train_x_month = self.scaler.transform(train_x_month)
-        
-        train_te = generate_sample_by_sliding_window(train_te, sample_len=window_size)
-        train_dataset = BasicDataset(
-            history=train_x, 
-            history_week_avg=train_x_week, history_day_avg=train_x_day, history_month_avg=train_x_month,
-            target=train_y, 
-            target_week_avg=train_y_week, target_day_avg=train_y_day, target_month_avg=train_y_month,
-            timestamp=train_te, training=True
+        # ===== scaler: fitted on the training split only =====
+        dim = train_data.shape[-1]
+        mean = [train_data[..., i:i + 1].mean() for i in range(dim)]
+        std = [train_data[..., i:i + 1].std() for i in range(dim)]
+        self.scaler = StandardScaler(mean, std)
+
+        def split_windows(rng):
+            d = self.data[rng[0]:rng[1]]
+            d_in = in_data[rng[0]:rng[1]]
+            te = self.timestamp[rng[0]:rng[1]]
+
+            s_d = generate_sample_by_sliding_window(d, sample_len=window_size)
+            s_in = s_d if d_in is d else generate_sample_by_sliding_window(d_in, sample_len=window_size)
+            s_te = generate_sample_by_sliding_window(te, sample_len=window_size)
+
+            x = self.scaler.transform(s_in[:, :sample_len, ..., :input_dim])
+            y = s_d[:, -output_len:, ..., :output_dim]                      # RAW
+            return x, y, s_te
+
+        train_x, train_y, train_te = split_windows(train_range)
+        val_x, val_y, val_te = split_windows(val_range)
+        test_x, test_y, test_te = split_windows(test_range)
+
+        # ===== spatial-anchor database: built from the training split only =====
+        train_scaled = self.scaler.transform(train_data[..., :input_dim])
+        self.spa_db = build_spatial_db(
+            train_scaled,
+            sample_len=sample_len,
+            predict_len=output_len,
+            stride=spa_cfg['stride'],
+            n_clusters=spa_cfg['n_clusters'],
+            emb_dim=spa_cfg['emb_dim'],
+            enc_epochs=spa_cfg['enc_epochs'],
+            dropout=spa_cfg.get('dropout', 0.1),
+            seed=spa_cfg['seed'],
+            log=log,
         )
+        self.spa_db['meta']['train_range'] = list(train_range)
 
-        # Validation set
-        val_data_normal = self.data[val_range[0]:val_range[1]]
-        val_week_avg = weekly_avg[val_range[0]:val_range[1]]
-        val_day_avg = daily_avg[val_range[0]:val_range[1]]
-        val_month_avg = monthly_avg[val_range[0]:val_range[1]]
-        val_te = self.timestamp[val_range[0]:val_range[1]]
-        
-        val_sample = generate_sample_by_sliding_window(val_data_normal, sample_len=window_size)
-        val_sample_week = generate_sample_by_sliding_window(val_week_avg, sample_len=window_size)
-        val_sample_day = generate_sample_by_sliding_window(val_day_avg, sample_len=window_size)
-        val_sample_month = generate_sample_by_sliding_window(val_month_avg, sample_len=window_size)
-        
-        val_x = val_sample[:, :sample_len, ..., :input_dim]
-        val_x_week = val_sample_week[:, :sample_len, ..., :input_dim]
-        val_x_day = val_sample_day[:, :sample_len, ..., :input_dim]
-        val_x_month = val_sample_month[:, :sample_len, ..., :input_dim]
-        val_y = val_sample[:, -output_len:, ..., :output_dim]
-        val_y_week = val_sample_week[:, -output_len:, ..., :output_dim]
-        val_y_day = val_sample_day[:, -output_len:, ..., :output_dim]
-        val_y_month = val_sample_month[:, -output_len:, ..., :output_dim]
-        
-        val_x = self.scaler.transform(val_x)
-        val_x_week = self.scaler.transform(val_x_week)
-        val_x_day = self.scaler.transform(val_x_day)
-        val_x_month = self.scaler.transform(val_x_month)
-        
-        val_te = generate_sample_by_sliding_window(val_te, sample_len=window_size)
-        val_dataset = BasicDataset(
-            history=val_x, 
-            history_week_avg=val_x_week, history_day_avg=val_x_day, history_month_avg=val_x_month,
-            target=val_y, 
-            target_week_avg=val_y_week, target_day_avg=val_y_day, target_month_avg=val_y_month,
-            timestamp=val_te
-        )
+        spa_values = self.spa_db['values'].cuda()          # (K, L, F_in)
+        L = spa_values.shape[1]
+        encoder = load_encoder(self.spa_db, spa_values.device)
 
-        # Test set
-        test_data_normal = self.data[test_range[0]:test_range[1]]
-        test_week_avg = weekly_avg[test_range[0]:test_range[1]]
-        test_day_avg = daily_avg[test_range[0]:test_range[1]]
-        test_month_avg = monthly_avg[test_range[0]:test_range[1]]
-        test_te = self.timestamp[test_range[0]:test_range[1]]
-        
-        test_sample = generate_sample_by_sliding_window(test_data_normal, sample_len=window_size)
-        test_sample_week = generate_sample_by_sliding_window(test_week_avg, sample_len=window_size)
-        test_sample_day = generate_sample_by_sliding_window(test_day_avg, sample_len=window_size)
-        test_sample_month = generate_sample_by_sliding_window(test_month_avg, sample_len=window_size)
-        
-        test_x = test_sample[:, :sample_len, ..., :input_dim]
-        test_x_week = test_sample_week[:, :sample_len, ..., :input_dim]
-        test_x_day = test_sample_day[:, :sample_len, ..., :input_dim]
-        test_x_month = test_sample_month[:, :sample_len, ..., :input_dim]
-        test_y = test_sample[:, -output_len:, ..., :output_dim]
-        test_y_week = test_sample_week[:, -output_len:, ..., :output_dim]
-        test_y_day = test_sample_day[:, -output_len:, ..., :output_dim]
-        test_y_month = test_sample_month[:, -output_len:, ..., :output_dim]
-        
-        test_x = self.scaler.transform(test_x)
-        test_x_week = self.scaler.transform(test_x_week)
-        test_x_day = self.scaler.transform(test_x_day)
-        test_x_month = self.scaler.transform(test_x_month)
-        
-        test_te = generate_sample_by_sliding_window(test_te, sample_len=window_size)
-        test_dataset = BasicDataset(
-            history=test_x, 
-            history_week_avg=test_x_week, history_day_avg=test_x_day, history_month_avg=test_x_month,
-            target=test_y, 
-            target_week_avg=test_y_week, target_day_avg=test_y_day, target_month_avg=test_y_month,
-            timestamp=test_te
-        )
+        spa_hist_slice = slice(0, sample_len)
+        spa_tgt_slice = slice(max(L - output_len, 0), L)
 
-        return train_dataset, val_dataset, test_dataset
+        mk = lambda x, y, te: BasicDataset(
+            history=x, target=y, spa_idx=assign_clusters(x, self.spa_db, encoder),
+            spa_values=spa_values, spa_hist_slice=spa_hist_slice, spa_tgt_slice=spa_tgt_slice,
+            timestamp=te)
+
+        return mk(train_x, train_y, train_te), mk(val_x, val_y, val_te), mk(test_x, test_y, test_te)
 
     def getadj(self):
         return self.adj_mx, self.distance_mx
-    
-    def getscalerclass(self):
-        return StandardScaler
 
 
 def generatetimestamp(start, periods, freq):
     time = pd.date_range(start=start, periods=periods, freq=freq)
-    
+
     month = np.reshape(time.month, (-1, 1))
     dayofmonth = np.reshape(time.day, (-1, 1))
     dayofweek = np.reshape(time.weekday, (-1, 1))
     hour = np.reshape(time.hour, (-1, 1))
     minute = np.reshape(time.minute, (-1, 1))
-    
+
     timestamp = np.concatenate((month, dayofmonth, dayofweek, hour, minute), -1)
-    timestamp = torch.tensor(timestamp)
-    
-    return timestamp
+    return torch.tensor(timestamp)
 
 
 timestampfun = {
@@ -374,41 +178,44 @@ timestampfun = {
     'PEMS07': lambda T: generatetimestamp(start='20170501 00:00:00', periods=T, freq='5min'),
     'PEMS04': lambda T: generatetimestamp(start='20180101 00:00:00', periods=T, freq='5min'),
     'PEMS03': lambda T: generatetimestamp(start='20180901 00:00:00', periods=T, freq='5min'),
-    'NYCTAXI': lambda T: generatetimestamp(start='20160401 00:00:00', periods=T, freq='30min'),
-    'CHIBIKE': lambda T: generatetimestamp(start='20160401 00:00:00', periods=T, freq='30min'),
 }
 
 
 class PEMSFLOWProvider(DataProvider):
+    """PEMS03/04/07/08 flow: <name>.npz (key 'data', (T, N, F)) + <name>.csv edge list."""
 
-    def read_data(self, data_path, adj_path=None) -> None:
+    def read_data(self, data_path, adj_path=None):
         data = torch.from_numpy(np.load(data_path)['data'][..., :])
-        
         T, node_num, features = data.shape
-        
-        if 'PEMS03' in self.dataset:
-            id_filename = adj_path.replace('csv', 'txt')
-        else:
-            id_filename = None
-        
+
+        id_filename = adj_path.replace('csv', 'txt') if 'PEMS03' in self.dataset else None
         adj_mx, distance_mx = get_adjacency_matrix(adj_path, node_num, id_filename)
         adj_mx = np.where(np.eye(node_num).astype('bool'), 1, adj_mx)
-        
+
         timestamp = timestampfun[self.dataset[:6]](T)
-        
         return data, node_num, features, adj_mx, distance_mx, timestamp
 
 
-class NYCTAXIProvider(DataProvider):
+class SpeedProvider(DataProvider):
+    """PEMS-BAY / METR-LA speed, built from the DCRNN h5 files. The npz holds
+    data (T, N, 1), timestamp (T,) = minutes since epoch in local time, adj (N, N).
 
-    def read_data(self, data_path, adj_path=None) -> None:
-        data = torch.from_numpy(np.load(data_path)['data'][..., :])
-        data = np.transpose(data, (1, 0, 2))
-        
+    - timestamps come from the real index (PEMS-BAY misses one hour at the 2017 DST switch)
+    - adj_mx is binarised, symmetrised and given a unit diagonal (same convention as PEMS)
+    - zeros mean missing data: run with --mask_zero (and --fill_missing on the input side)
+    """
+
+    def read_data(self, data_path, adj_path=None):
+        z = np.load(data_path)
+        data = torch.from_numpy(z['data'].astype(np.float32))
         T, node_num, features = data.shape
-        
-        adj_mx = np.ones((node_num, node_num)).astype(np.float32)
-        distance_mx = np.ones((node_num, node_num)).astype(np.float32)
-        timestamp = timestampfun[self.dataset](T)
-        
+
+        w = z['adj'].astype(np.float32)
+        adj_mx = ((w > 0) | (w.T > 0)).astype(np.float32)
+        adj_mx = np.where(np.eye(node_num).astype('bool'), 1, adj_mx)
+        distance_mx = np.maximum(w, w.T)
+
+        time = pd.to_datetime(z['timestamp'].astype(np.int64), unit='m')
+        timestamp = torch.tensor(np.stack([time.month, time.day, time.weekday,
+                                           time.hour, time.minute], -1))
         return data, node_num, features, adj_mx, distance_mx, timestamp

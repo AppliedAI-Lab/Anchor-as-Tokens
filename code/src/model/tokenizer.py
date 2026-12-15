@@ -21,11 +21,14 @@ class Time2TokenPerNode(nn.Module):
         self.season_conv3 = nn.Conv1d(features, emb_dim - 2*(emb_dim // 3), kernel_size=6, padding=3)
         self.season_fc = nn.Linear(emb_dim, emb_dim)
         
+        # hidden = emb_dim (không phải emb_dim*2): nhánh residual chỉ nhận T*F + tim_dim
+        # đầu vào (~140 chiều với PEMS), hidden 2x emb_dim là dư thừa và là layer đắt thứ hai
+        # của tokenizer. Hạ xuống emb_dim tiết kiệm ~102K params ở token_dim=256.
         self.residual_fc = nn.Sequential(
-            nn.Linear(sample_len * features + tim_dim, emb_dim * 2),
+            nn.Linear(sample_len * features + tim_dim, emb_dim),
             nn.GELU(),
             nn.Dropout(dropout),
-            nn.Linear(emb_dim * 2, emb_dim)
+            nn.Linear(emb_dim, emb_dim)
         )
         
         grad_input_dim = (sample_len - 1) * features + (sample_len - 2) * features + tim_dim
